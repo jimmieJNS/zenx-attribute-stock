@@ -73,3 +73,7 @@ Variant names stored entity-encoded (1/16&quot;) now display as
   **duplicate-model policy** (allow / report / disallow) in Settings.
 - CSV export/import now carries `oos_label_id`, `oos_label` and
   `back_in_stock_date`.
+
+
+## v1.1.5 (2026-12-24)
+Product Detail variant table: back-in-stock date/label inputs constrained to their columns so the date no longer covers Qty; qty fully visible; table scrolls horizontally on narrow screens instead of overlapping. CSS only.

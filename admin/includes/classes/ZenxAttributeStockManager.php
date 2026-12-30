@@ -15,7 +15,7 @@
  */
 class ZenxAttributeStockManager
 {
-    public const VERSION = 'v1.1.4';
+    public const VERSION = 'v1.1.8';
 
     public static function e($v): string
     {
@@ -42,6 +42,54 @@ class ZenxAttributeStockManager
     private static function langId(): int
     {
         return isset($_SESSION['languages_id']) ? max(1, (int)$_SESSION['languages_id']) : 1;
+    }
+
+    /** Please Choose / Please Select placeholder value (not a real variant). */
+    public static function isPlaceholderValueName($name): bool
+    {
+        $name = trim(self::plain((string)$name));
+        return (bool)preg_match('/^[^a-zA-Z]*please\s+(choose|select)\b/i', $name);
+    }
+
+    /** SQL: variant row $alias carries no placeholder attribute value. */
+    private static function noPlaceholderSql(string $alias = 'pos'): string
+    {
+        $p = self::p();
+        $lang = self::langId();
+        return "NOT EXISTS (SELECT 1 FROM {$p}products_options_stock_attributes zposa"
+            . " JOIN {$p}products_options_values zpov"
+            . " ON zpov.products_options_values_id = zposa.options_values_id"
+            . " AND zpov.language_id = $lang"
+            . " WHERE zposa.pos_id = $alias.pos_id"
+            . " AND zpov.products_options_values_name REGEXP"
+            . " '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)')";
+    }
+
+    /** Do these option/value pairs include a placeholder value? */
+    public static function pairsContainPlaceholder(array $pairs): bool
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $pairs))));
+        if (!$ids) return false;
+        global $db;
+        $r = $db->Execute("SELECT products_options_values_name FROM " . self::p()
+            . "products_options_values WHERE language_id = " . self::langId()
+            . " AND products_options_values_id IN (" . implode(',', $ids) . ")");
+        while (!$r->EOF) {
+            if (self::isPlaceholderValueName($r->fields['products_options_values_name'])) return true;
+            $r->MoveNext();
+        }
+        return false;
+    }
+
+    /** Is this existing variant row a placeholder combination? */
+    public static function variantIsPlaceholder(int $posId): bool
+    {
+        if ($posId <= 0) return false;
+        global $db;
+        $r = $db->Execute("SELECT pos.pos_id FROM " . self::p()
+            . "products_options_stock pos WHERE pos.pos_id = $posId AND "
+            . self::noPlaceholderSql('pos') . " LIMIT 1");
+        return $r->EOF;
     }
 
     public static function tablesExist(): bool
@@ -161,9 +209,10 @@ class ZenxAttributeStockManager
             . " COALESCE(NULLIF(m.label_name, ''), n.pos_name) AS label_name,"
             . " COALESCE(m.label_color, '#b45309') AS label_color,"
             . " (SELECT COUNT(*) FROM {$p}products_options_stock s"
-            . "   WHERE s.pos_name_id = n.pos_name_id) AS assigned,"
+            . "   WHERE s.pos_name_id = n.pos_name_id AND " . self::noPlaceholderSql('s') . ") AS assigned,"
             . " (SELECT COUNT(*) FROM {$p}products_options_stock s"
-            . "   WHERE s.pos_name_id = n.pos_name_id AND s.products_quantity <= 0) AS assigned_out"
+            . "   WHERE s.pos_name_id = n.pos_name_id AND s.products_quantity <= 0"
+            . "   AND " . self::noPlaceholderSql('s') . ") AS assigned_out"
             . " FROM {$p}products_options_stock_names n"
             . " LEFT JOIN {$p}zenx_attribute_stock_labels m ON m.pos_name_id = n.pos_name_id"
             . " WHERE n.language_id = $lang ORDER BY n.pos_name_id");
@@ -337,7 +386,7 @@ class ZenxAttributeStockManager
             . "   AND po.language_id = $lang"
             . " LEFT JOIN {$p}products_options_values pov"
             . "   ON pov.products_options_values_id = posa.options_values_id AND pov.language_id = $lang"
-            . " WHERE pos.pos_date > '0001-01-01' AND $dateWhere"
+            . " WHERE pos.pos_date > '0001-01-01' AND $dateWhere AND " . self::noPlaceholderSql('pos')
             . " GROUP BY pos.pos_id ORDER BY pos.pos_date, pos.pos_id LIMIT " . max(1, $limit));
         $rows = [];
         while (!$r->EOF) { $rows[] = $r->fields; $r->MoveNext(); }
@@ -356,7 +405,7 @@ class ZenxAttributeStockManager
         $r = $db->Execute("SELECT COUNT(*) AS c FROM {$p}products_options_stock pos"
             . " JOIN {$p}products_options_stock_names n ON n.pos_name_id = pos.pos_name_id"
             . "   AND n.language_id = $lang AND n.pos_name LIKE '%[date]%'"
-            . " WHERE pos.pos_date > '0001-01-01' AND $dateWhere");
+            . " WHERE pos.pos_date > '0001-01-01' AND $dateWhere AND " . self::noPlaceholderSql('pos'));
         return $r->EOF ? 0 : (int)$r->fields['c'];
     }
 
@@ -370,16 +419,20 @@ class ZenxAttributeStockManager
             return $r->EOF ? 0.0 : (float)array_values($r->fields)[0];
         };
         return [
-            'variants' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock"),
-            'products' => (int)$one("SELECT COUNT(DISTINCT products_id) FROM {$p}products_options_stock"),
-            'units' => $one("SELECT COALESCE(SUM(products_quantity),0) FROM {$p}products_options_stock"),
-            'out' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock WHERE products_quantity <= 0"),
-            'low' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock"
-                . " WHERE products_quantity > 0 AND products_quantity <= $threshold"),
+            'variants' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock pos WHERE " . self::noPlaceholderSql('pos')),
+            'products' => (int)$one("SELECT COUNT(DISTINCT pos.products_id) FROM {$p}products_options_stock pos WHERE " . self::noPlaceholderSql('pos')),
+            'units' => $one("SELECT COALESCE(SUM(pos.products_quantity),0) FROM {$p}products_options_stock pos WHERE " . self::noPlaceholderSql('pos')),
+            'out' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock pos WHERE pos.products_quantity <= 0 AND " . self::noPlaceholderSql('pos')),
+            'low' => (int)$one("SELECT COUNT(*) FROM {$p}products_options_stock pos"
+                . " WHERE pos.products_quantity > 0 AND pos.products_quantity <= $threshold AND " . self::noPlaceholderSql('pos')),
             'mismatches' => count(self::mismatches()),
             'no_variant_products' => (int)$one(
                 "SELECT COUNT(*) FROM (SELECT DISTINCT pa.products_id FROM {$p}products_attributes pa"
+                . " JOIN {$p}products_options_values pov ON pov.products_options_values_id = pa.options_values_id"
+                . "   AND pov.language_id = " . self::langId()
+                . "   AND pov.products_options_values_name NOT REGEXP '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)'"
                 . " LEFT JOIN {$p}products_options_stock pos ON pos.products_id = pa.products_id"
+                . "   AND " . self::noPlaceholderSql('pos')
                 . " WHERE pos.pos_id IS NULL) t"),
         ];
     }
@@ -430,7 +483,7 @@ class ZenxAttributeStockManager
     private static function variantWhere(string $q, string $filter): array
     {
         $threshold = self::intSetting('ZENX_ATTRIBUTE_STOCK_LOW_STOCK_THRESHOLD', 5, 0, 100000);
-        $where = [];
+        $where = [self::noPlaceholderSql('pos')];
         if ($q !== '') {
             $like = "'%" . zen_db_input($q) . "%'";
             $where[] = "(pd.products_name LIKE $like OR p.products_model LIKE $like"
@@ -528,7 +581,7 @@ class ZenxAttributeStockManager
             . " COALESCE(SUM(pos.products_quantity), 0) AS units"
             . " FROM {$p}products_options_stock pos"
             . " LEFT JOIN {$p}products pr ON pr.products_id = pos.products_id"
-            . " WHERE pr.products_id IS NULL");
+            . " WHERE pr.products_id IS NULL AND " . self::noPlaceholderSql('pos'));
         $preview = ['rows' => 0, 'products' => 0, 'units' => 0.0,
             'attribute_rows' => 0, 'product_ids' => []];
         if (!$r->EOF) {
@@ -540,12 +593,12 @@ class ZenxAttributeStockManager
             . " FROM {$p}products_options_stock_attributes posa"
             . " JOIN {$p}products_options_stock pos ON pos.pos_id = posa.pos_id"
             . " LEFT JOIN {$p}products pr ON pr.products_id = pos.products_id"
-            . " WHERE pr.products_id IS NULL");
+            . " WHERE pr.products_id IS NULL AND " . self::noPlaceholderSql('pos'));
         if (!$r->EOF) $preview['attribute_rows'] = (int)$r->fields['c'];
         $r = $db->Execute("SELECT DISTINCT pos.products_id"
             . " FROM {$p}products_options_stock pos"
             . " LEFT JOIN {$p}products pr ON pr.products_id = pos.products_id"
-            . " WHERE pr.products_id IS NULL ORDER BY pos.products_id LIMIT 50");
+            . " WHERE pr.products_id IS NULL AND " . self::noPlaceholderSql('pos') . " ORDER BY pos.products_id LIMIT 50");
         while (!$r->EOF) {
             $preview['product_ids'][] = (int)$r->fields['products_id'];
             $r->MoveNext();
@@ -661,9 +714,13 @@ class ZenxAttributeStockManager
             . " COUNT(DISTINCT pa.options_id) AS option_count"
             . " FROM {$p}products p"
             . " JOIN {$p}products_attributes pa ON pa.products_id = p.products_id"
+            . " JOIN {$p}products_options_values pov ON pov.products_options_values_id = pa.options_values_id"
+            . "   AND pov.language_id = $lang"
+            . "   AND pov.products_options_values_name NOT REGEXP '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)'"
             . " LEFT JOIN {$p}products_description pd ON pd.products_id = p.products_id"
             . "   AND pd.language_id = $lang"
             . " LEFT JOIN {$p}products_options_stock pos ON pos.products_id = p.products_id"
+            . "   AND " . self::noPlaceholderSql('pos')
             . " WHERE pos.pos_id IS NULL $where"
             . " GROUP BY p.products_id ORDER BY pd.products_name LIMIT $limit");
         $rows = [];
@@ -682,10 +739,10 @@ class ZenxAttributeStockManager
         $r = $db->Execute(
             "SELECT p.products_id, p.products_model, p.products_quantity, p.products_status,"
             . " pd.products_name,"
-            . " (SELECT COALESCE(SUM(products_quantity),0) FROM {$p}products_options_stock"
-            . "   WHERE products_id = p.products_id) AS variant_sum,"
-            . " (SELECT COUNT(*) FROM {$p}products_options_stock"
-            . "   WHERE products_id = p.products_id) AS variant_count"
+            . " (SELECT COALESCE(SUM(pos.products_quantity),0) FROM {$p}products_options_stock pos"
+            . "   WHERE pos.products_id = p.products_id AND " . self::noPlaceholderSql('pos') . ") AS variant_sum,"
+            . " (SELECT COUNT(*) FROM {$p}products_options_stock pos"
+            . "   WHERE pos.products_id = p.products_id AND " . self::noPlaceholderSql('pos') . ") AS variant_count"
             . " FROM {$p}products p"
             . " LEFT JOIN {$p}products_description pd ON pd.products_id = p.products_id"
             . "   AND pd.language_id = $lang"
@@ -697,7 +754,7 @@ class ZenxAttributeStockManager
     {
         global $db;
         $r = $db->Execute(self::variantSelect()
-            . " WHERE pos.products_id = $productsId GROUP BY pos.pos_id"
+            . " WHERE pos.products_id = $productsId AND " . self::noPlaceholderSql('pos') . " GROUP BY pos.pos_id"
             . " ORDER BY variant_label, pos.pos_model, pos.pos_id");
         $rows = [];
         while (!$r->EOF) {
@@ -726,6 +783,10 @@ class ZenxAttributeStockManager
             . "   pa.products_options_sort_order, pov.products_options_values_name");
         $options = [];
         while (!$r->EOF) {
+            if (self::isPlaceholderValueName($r->fields['products_options_values_name'])) {
+                $r->MoveNext();
+                continue;
+            }
             $oid = (int)$r->fields['options_id'];
             if (!isset($options[$oid])) {
                 $options[$oid] = ['name' => (string)$r->fields['products_options_name'], 'values' => []];
@@ -790,7 +851,7 @@ class ZenxAttributeStockManager
     {
         global $db;
         $p = self::p();
-        if (!$pairs || self::findVariant($productsId, $pairs) > 0) return 0;
+        if (!$pairs || self::pairsContainPlaceholder($pairs) || self::findVariant($productsId, $pairs) > 0) return 0;
         $model = substr(trim($model), 0, 32);
         $barcode = substr(trim($barcode), 0, 128);
         $db->Execute("INSERT INTO {$p}products_options_stock"
@@ -834,8 +895,9 @@ class ZenxAttributeStockManager
             . " WHERE products_id = $productsId LIMIT 1");
         if ($r->EOF) return [0.0, 0.0];
         $before = (float)$r->fields['products_quantity'];
-        $s = $db->Execute("SELECT COALESCE(SUM(products_quantity),0) AS q"
-            . " FROM {$p}products_options_stock WHERE products_id = $productsId");
+        $s = $db->Execute("SELECT COALESCE(SUM(pos.products_quantity),0) AS q"
+            . " FROM {$p}products_options_stock pos WHERE pos.products_id = $productsId"
+            . " AND " . self::noPlaceholderSql('pos'));
         $after = $s->EOF ? 0.0 : (float)$s->fields['q'];
         $db->Execute("UPDATE {$p}products SET products_quantity = $after,"
             . " products_last_modified = NOW() WHERE products_id = $productsId");
@@ -862,7 +924,7 @@ class ZenxAttributeStockManager
             . " pd.products_name, SUM(pos.products_quantity) AS variant_sum,"
             . " COUNT(pos.pos_id) AS variant_count"
             . " FROM {$p}products p"
-            . " JOIN {$p}products_options_stock pos ON pos.products_id = p.products_id"
+            . " JOIN {$p}products_options_stock pos ON pos.products_id = p.products_id AND " . self::noPlaceholderSql('pos')
             . " LEFT JOIN {$p}products_description pd ON pd.products_id = p.products_id"
             . "   AND pd.language_id = $lang"
             . " GROUP BY p.products_id, p.products_quantity"
@@ -895,7 +957,7 @@ class ZenxAttributeStockManager
                 "SELECT pos.pos_id, pos.products_id, pos.pos_model, pos.pos_barcode, pos.products_quantity"
                 . " FROM {$p}products_options_stock pos"
                 . " LEFT JOIN {$p}products pr ON pr.products_id = pos.products_id"
-                . " WHERE pr.products_id IS NULL ORDER BY pos.products_id, pos.pos_id LIMIT 500"),
+                . " WHERE pr.products_id IS NULL AND " . self::noPlaceholderSql('pos') . " ORDER BY pos.products_id, pos.pos_id LIMIT 500"),
             'orphan_option' => $collect(
                 "SELECT posa.pos_attribute_id, posa.pos_id, posa.products_id,"
                 . " posa.options_id, posa.options_values_id"
@@ -918,24 +980,25 @@ class ZenxAttributeStockManager
                 . " LEFT JOIN {$p}products_options_stock_attributes posa ON posa.pos_id = pos.pos_id"
                 . " WHERE posa.pos_attribute_id IS NULL ORDER BY pos.pos_id LIMIT 500"),
             'duplicate_combos' => $collect(
-                "SELECT products_id, pos_hash, COUNT(*) AS c,"
-                . " GROUP_CONCAT(pos_id ORDER BY pos_id) AS pos_ids"
-                . " FROM {$p}products_options_stock GROUP BY products_id, pos_hash"
+                "SELECT pos.products_id, pos.pos_hash, COUNT(*) AS c,"
+                . " GROUP_CONCAT(pos.pos_id ORDER BY pos.pos_id) AS pos_ids"
+                . " FROM {$p}products_options_stock pos WHERE " . self::noPlaceholderSql('pos')
+                . " GROUP BY pos.products_id, pos.pos_hash"
                 . " HAVING c > 1 ORDER BY products_id LIMIT 500"),
             'duplicate_models' => $collect(
-                "SELECT pos_model, COUNT(*) AS c, GROUP_CONCAT(pos_id ORDER BY pos_id) AS pos_ids,"
-                . " GROUP_CONCAT(DISTINCT products_id) AS product_ids"
-                . " FROM {$p}products_options_stock"
-                . " WHERE pos_model IS NOT NULL AND pos_model <> ''"
-                . " GROUP BY pos_model HAVING c > 1 ORDER BY pos_model LIMIT 500"),
+                "SELECT pos.pos_model, COUNT(*) AS c, GROUP_CONCAT(pos.pos_id ORDER BY pos.pos_id) AS pos_ids,"
+                . " GROUP_CONCAT(DISTINCT pos.products_id) AS product_ids"
+                . " FROM {$p}products_options_stock pos"
+                . " WHERE pos.pos_model IS NOT NULL AND pos.pos_model <> '' AND " . self::noPlaceholderSql('pos')
+                . " GROUP BY pos.pos_model HAVING c > 1 ORDER BY pos.pos_model LIMIT 500"),
             'duplicate_barcodes' => $collect(
-                "SELECT pos_barcode, COUNT(*) AS c, GROUP_CONCAT(pos_id ORDER BY pos_id) AS pos_ids,"
-                . " GROUP_CONCAT(DISTINCT products_id) AS product_ids"
-                . " FROM {$p}products_options_stock"
-                . " WHERE pos_barcode IS NOT NULL AND pos_barcode <> ''"
-                . " GROUP BY pos_barcode HAVING c > 1 ORDER BY pos_barcode LIMIT 500"),
+                "SELECT pos.pos_barcode, COUNT(*) AS c, GROUP_CONCAT(pos.pos_id ORDER BY pos.pos_id) AS pos_ids,"
+                . " GROUP_CONCAT(DISTINCT pos.products_id) AS product_ids"
+                . " FROM {$p}products_options_stock pos"
+                . " WHERE pos.pos_barcode IS NOT NULL AND pos.pos_barcode <> '' AND " . self::noPlaceholderSql('pos')
+                . " GROUP BY pos.pos_barcode HAVING c > 1 ORDER BY pos.pos_barcode LIMIT 500"),
             'negative' => $collect(self::variantSelect()
-                . " WHERE pos.products_quantity < 0 GROUP BY pos.pos_id ORDER BY pos.products_quantity"),
+                . " WHERE pos.products_quantity < 0 AND " . self::noPlaceholderSql('pos') . " GROUP BY pos.pos_id ORDER BY pos.products_quantity"),
         ];
     }
 
@@ -958,6 +1021,7 @@ class ZenxAttributeStockManager
             $variantWhere[] = '(p.products_id IS NULL OR p.products_status = 1)';
         }
         if (!$includeBlank) $variantWhere[] = "COALESCE(TRIM(pos.pos_model), '') <> ''";
+        $variantWhere[] = self::noPlaceholderSql('pos');
         return "SELECT UPPER(TRIM(COALESCE(p.products_model, ''))) AS model_key,"
             . " TRIM(COALESCE(p.products_model, '')) AS display_model,"
             . " 'base' AS source, pd.products_name AS search_name"
@@ -1047,7 +1111,7 @@ class ZenxAttributeStockManager
             . "   AND po.language_id = $lang"
             . " LEFT JOIN {$p}products_options_values pov"
             . "   ON pov.products_options_values_id = posa.options_values_id AND pov.language_id = $lang"
-            . " WHERE UPPER(TRIM(COALESCE(pos.pos_model, ''))) IN ($in)$variantStatus"
+            . " WHERE UPPER(TRIM(COALESCE(pos.pos_model, ''))) IN ($in)$variantStatus AND " . self::noPlaceholderSql('pos')
             . " GROUP BY pos.pos_id");
         while (!$r->EOF) {
             $rows[] = $r->fields;
@@ -1164,7 +1228,8 @@ class ZenxAttributeStockManager
     public static function exportRows(int $productsId = 0): array
     {
         global $db;
-        $where = $productsId > 0 ? " WHERE pos.products_id = $productsId" : '';
+        $where = " WHERE " . self::noPlaceholderSql('pos')
+            . ($productsId > 0 ? " AND pos.products_id = $productsId" : '');
         $r = $db->Execute(self::variantSelect() . $where
             . " GROUP BY pos.pos_id ORDER BY pos.products_id, pos.pos_id");
         $rows = [];
@@ -1210,6 +1275,15 @@ class ZenxAttributeStockManager
                 continue;
             }
             $qty = (float)$qtyRaw;
+            if (self::pairsContainPlaceholder($pairs) || self::variantIsPlaceholder($posId)) {
+                $out[] = ['line' => $line, 'status' => 'error',
+                    'detail' => 'Please Choose / Please Select is a placeholder, not a variant.',
+                    'pos_id' => 0, 'products_id' => $productsId, 'pairs' => $pairs, 'qty' => $qty,
+                    'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate]
+                    + (array_key_exists('image', $row) || array_key_exists('variant_image', $row)
+                        ? ['image' => (string)($row['variant_image'] ?? $row['image'] ?? '')] : []);
+                continue;
+            }
             $existing = null;
             if ($posId > 0) {
                 $r = $db->Execute("SELECT pos_id, products_id, products_quantity, pos_model, pos_barcode, pos_name_id, pos_date"
@@ -1316,8 +1390,9 @@ class ZenxAttributeStockManager
         if ($model === '') return '';
         $p = self::p();
         $m = zen_db_input($model);
-        $r = $db->Execute("SELECT pos_id, products_id FROM {$p}products_options_stock"
-            . " WHERE TRIM(pos_model) = '$m' AND pos_id <> $excludePosId LIMIT 1");
+        $r = $db->Execute("SELECT pos.pos_id, pos.products_id FROM {$p}products_options_stock pos"
+            . " WHERE TRIM(pos.pos_model) = '$m' AND pos.pos_id <> $excludePosId"
+            . " AND " . self::noPlaceholderSql('pos') . " LIMIT 1");
         if (!$r->EOF) {
             return 'variant #' . (int)$r->fields['pos_id']
                 . ' on product #' . (int)$r->fields['products_id'];
@@ -1363,9 +1438,12 @@ class ZenxAttributeStockManager
         $r = $db->Execute("SELECT DISTINCT p.products_id, p.products_model, p.products_status,"
             . " pd.products_name,"
             . " (SELECT COUNT(*) FROM {$p}products_options_stock pos"
-            . "   WHERE pos.products_id = p.products_id) AS variant_count"
+            . "   WHERE pos.products_id = p.products_id AND " . self::noPlaceholderSql('pos') . ") AS variant_count"
             . " FROM {$p}products p$join"
             . " JOIN {$p}products_attributes pa ON pa.products_id = p.products_id"
+            . " JOIN {$p}products_options_values pov ON pov.products_options_values_id = pa.options_values_id"
+            . "   AND pov.language_id = $lang"
+            . "   AND pov.products_options_values_name NOT REGEXP '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)'"
             . " LEFT JOIN {$p}products_description pd ON pd.products_id = p.products_id"
             . "   AND pd.language_id = $lang"
             . " WHERE 1 = 1$where ORDER BY pd.products_name LIMIT " . max(1, $limit));
@@ -1448,7 +1526,8 @@ class ZenxAttributeStockManager
             . " LEFT JOIN {$p}products pr ON pr.products_id = pos.products_id"
             . " LEFT JOIN {$p}products_description pd ON pd.products_id = pos.products_id"
             . "   AND pd.language_id = " . self::langId()
-            . ($productsId > 0 ? " WHERE pos.products_id = $productsId" : ''));
+            . " WHERE " . self::noPlaceholderSql('pos')
+            . ($productsId > 0 ? " AND pos.products_id = $productsId" : ''));
         while (!$r->EOF) {
             $variants[(int)$r->fields['products_id'] . '|' . $r->fields['pos_hash']] = $r->fields;
             $r->MoveNext();

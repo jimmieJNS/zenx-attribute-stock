@@ -597,7 +597,7 @@ $tabs = ['variants' => 'Variant Stock', 'product' => 'Product Detail',
 .zas-admin .zas-model { width: 11em; }
 .zas-admin .zas-barcode { width: 13em; }
 .zas-admin .zas-labelsel { width: 13em; }
-.zas-admin .zas-bis { width: 10.5em; }
+.zas-admin .zas-bis { width: 9.75em; }
 .zas-admin .zas-color { width: 4.5rem; padding: .15rem; }
 .zas-admin .zas-label-row { display:grid; align-items:center; gap:.5rem;
   grid-template-columns: minmax(9rem,1fr) minmax(11rem,1.3fr) 4.5rem minmax(8rem,1fr) auto auto; }
@@ -651,9 +651,14 @@ body.dark .zas-admin .zas-chip.zas-chip-orphan.zas-chip-active { background:#b91
 .zas-admin .zas-orphan-card h2 { font-size:1rem; font-weight:700; margin:0 0 .35rem; }
 .zas-admin .zas-orphan-card p { margin:0 0 .5rem; }
 .zas-admin .zas-variant-row { display: grid; align-items: center; gap: .5rem;
-  grid-template-columns: minmax(9rem, 1fr) minmax(9rem, 1fr) 13rem 10.5rem 6.5rem minmax(4.5rem, auto) auto; }
+  grid-template-columns: minmax(8.5rem, 1fr) minmax(8.5rem, 1fr) minmax(10rem, 12.5rem) 10rem 5.75rem minmax(3rem, auto) auto; }
 .zas-admin .zas-variant-row .zas-model, .zas-admin .zas-variant-row .zas-barcode,
-.zas-admin .zas-variant-row .zas-qty { width: 100%; min-width: 0; }
+.zas-admin .zas-variant-row .zas-labelsel, .zas-admin .zas-variant-row .zas-bis,
+.zas-admin .zas-variant-row .zas-qty { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.zas-admin .zas-qty { text-align: right; }
+.zas-admin .table-responsive { overflow-x: auto; }
+.zas-admin .table-responsive > table { min-width: 62rem; }
+.zas-admin td .form-control, .zas-admin td .form-select { max-width: 100%; box-sizing: border-box; }
 .zas-admin .zas-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: .45rem; }
 .zas-admin .zas-add-variant { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; }
 .zas-admin .zas-add-variant .zas-field { flex: 0 1 14rem; min-width: 10rem; }

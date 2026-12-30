@@ -48,6 +48,20 @@ class zenxAttributeStockAdminObserver extends base
         return defined('DB_PREFIX') ? DB_PREFIX : '';
     }
 
+    /** SQL: variant row $alias carries no Please Choose/Select placeholder. */
+    private function noPlaceholderSql(string $alias = 'pos'): string
+    {
+        $p = $this->p();
+        $lang = isset($_SESSION['languages_id']) ? max(1, (int)$_SESSION['languages_id']) : 1;
+        return "NOT EXISTS (SELECT 1 FROM {$p}products_options_stock_attributes zposa"
+            . " JOIN {$p}products_options_values zpov"
+            . " ON zpov.products_options_values_id = zposa.options_values_id"
+            . " AND zpov.language_id = $lang"
+            . " WHERE zposa.pos_id = $alias.pos_id"
+            . " AND zpov.products_options_values_name REGEXP"
+            . " '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)')";
+    }
+
     private function setting(string $key, string $default = ''): string
     {
         if (defined($key)) {
@@ -114,8 +128,9 @@ class zenxAttributeStockAdminObserver extends base
     private function resyncParent(int $pid): void
     {
         global $db;
-        $r = $db->Execute("SELECT COUNT(*) AS c, COALESCE(SUM(products_quantity),0) AS qty"
-            . " FROM " . $this->p() . "products_options_stock WHERE products_id = $pid");
+        $r = $db->Execute("SELECT COUNT(*) AS c, COALESCE(SUM(pos.products_quantity),0) AS qty"
+            . " FROM " . $this->p() . "products_options_stock pos WHERE pos.products_id = $pid"
+            . " AND " . $this->noPlaceholderSql('pos'));
         if (!$r->EOF && (int)$r->fields['c'] > 0) {
             $db->Execute("UPDATE " . $this->p() . "products SET products_quantity = "
                 . (float)$r->fields['qty'] . " WHERE products_id = $pid LIMIT 1");
@@ -315,9 +330,10 @@ class zenxAttributeStockAdminObserver extends base
         global $db;
         $p = $this->p();
         $this->deleteVariantsWhere("pos.products_id = $dst", false);
-        $rows = $db->Execute("SELECT pos_id, pos_name_id, products_quantity, pos_model, pos_date"
-            . ( $this->columnExists('pos_barcode') ? ", pos_barcode" : ", NULL AS pos_barcode")
-            . " FROM {$p}products_options_stock WHERE products_id = $src");
+        $rows = $db->Execute("SELECT pos.pos_id, pos.pos_name_id, pos.products_quantity, pos.pos_model, pos.pos_date"
+            . ( $this->columnExists('pos_barcode') ? ", pos.pos_barcode" : ", NULL AS pos_barcode")
+            . " FROM {$p}products_options_stock pos WHERE pos.products_id = $src"
+            . " AND " . $this->noPlaceholderSql('pos'));
         while (!$rows->EOF) {
             $attrs = $db->Execute("SELECT options_id, options_values_id"
                 . " FROM {$p}products_options_stock_attributes"
@@ -363,11 +379,17 @@ class zenxAttributeStockAdminObserver extends base
         $pid = is_array($product) ? (int)($product['products_id'] ?? 0) : 0;
         if ($pid <= 0 || !defined('FILENAME_ZENX_ATTRIBUTE_STOCK')) return;
         global $db;
-        $r = $db->Execute("SELECT COUNT(*) AS c FROM " . $this->p()
-            . "products_attributes WHERE products_id = $pid");
+        $lang = isset($_SESSION['languages_id']) ? max(1, (int)$_SESSION['languages_id']) : 1;
+        $r = $db->Execute("SELECT COUNT(*) AS c FROM " . $this->p() . "products_attributes pa"
+            . " JOIN " . $this->p() . "products_options_values pov"
+            . " ON pov.products_options_values_id = pa.options_values_id AND pov.language_id = $lang"
+            . " AND pov.products_options_values_name NOT REGEXP"
+            . " '^[^a-zA-Z]*please[[:space:]]+(choose|select)([^a-zA-Z]|$)'"
+            . " WHERE pa.products_id = $pid");
         if ($r->EOF || (int)$r->fields['c'] === 0) return;
         $v = $db->Execute("SELECT COUNT(*) AS c FROM " . $this->p()
-            . "products_options_stock WHERE products_id = $pid");
+            . "products_options_stock pos WHERE pos.products_id = $pid"
+            . " AND " . $this->noPlaceholderSql('pos'));
         $count = $v->EOF ? 0 : (int)$v->fields['c'];
         $additional_icons .= ' <a href="'
             . htmlspecialchars(html_entity_decode(zen_href_link(

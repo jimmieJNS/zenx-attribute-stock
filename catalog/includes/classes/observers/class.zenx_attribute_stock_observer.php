@@ -713,17 +713,52 @@ class zenxAttributeStockObserver extends base
   }
   document.addEventListener('DOMContentLoaded', function(){
     var f = fields();
-    if(data.config.pleaseChoose && Object.keys(f).length > 1){
+    if(data.config.pleaseChoose){
       Object.keys(f).forEach(function(oid){
         f[oid].forEach(function(el){
           if(el.tagName !== 'SELECT') return;
-          var hasPlease = Array.prototype.some.call(el.options, function(o){
-            return /please (choose|select)/i.test(o.textContent || '');
+          var please = null;
+          Array.prototype.forEach.call(el.options, function(o){
+            if(/please (choose|select)/i.test(o.textContent || '')) please = o;
           });
-          if(el.tagName === 'SELECT' && !hasPlease && el.options.length && el.options[0].value){
+          if(please){
+            please.value = ''; please.textContent = data.config.pleaseText;
+            please.disabled = false; please.hidden = false;
+            el.insertBefore(please, el.options[0]);
+          } else if(el.options.length){
             var opt = document.createElement('option');
             opt.value = ''; opt.textContent = data.config.pleaseText;
-            el.insertBefore(opt, el.options[0]); el.value = '';
+            el.insertBefore(opt, el.options[0]);
+          }
+          // Always start on Please Choose, even when no placeholder
+          // attribute value exists and the browser auto-selected the
+          // first real value (e.g. 101 White).
+          el.value = '';
+        });
+      });
+      document.querySelectorAll('form').forEach(function(form){
+        if(!form.querySelector('select[name^="id["]')) return;
+        form.addEventListener('submit', function(ev){
+          var bad = null;
+          form.querySelectorAll('select[name^="id["]').forEach(function(el){
+            if(!bad && !el.value) bad = el;
+          });
+          if(bad){
+            ev.preventDefault();
+            var lab = bad.id ? document.querySelector('label[for="' + bad.id + '"]') : null;
+            var name = lab ? lab.textContent.trim() : 'an option';
+            var msg = document.getElementById('zenx-please-choose-msg');
+            if(!msg){
+              msg = document.createElement('div');
+              msg.id = 'zenx-please-choose-msg';
+              msg.setAttribute('role','alert');
+              msg.style.cssText = 'background:#f8d7da;color:#842029;border:1px solid #f5c2c7;border-radius:6px;padding:10px 14px;margin:10px 0;font-weight:600;';
+              bad.closest('.wrapperAttribsOptions, .attribBlock, form').prepend(msg);
+            }
+            msg.textContent = 'Please choose ' + name + ' before adding to cart.';
+            bad.style.outline = '2px solid #dc3545';
+            bad.focus();
+            msg.scrollIntoView({behavior:'smooth', block:'center'});
           }
         });
       });

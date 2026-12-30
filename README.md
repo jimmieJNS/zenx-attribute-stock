@@ -1,4 +1,4 @@
-# zenX Attribute Stock v1.1.4
+# zenX Attribute Stock v1.1.5
 
 Variant stock manager for Zen Cart 2.2.2 / 2.2.3. Encapsulated plugin,
 no core edits.
@@ -118,3 +118,7 @@ the logs folder (nothing is deleted if the backup cannot be
 written), and needs both the confirm tick and the confirm prompt.
 Variant names stored entity-encoded (1/16&quot;) now display as
 1/16" instead of the literal &quot;.
+
+
+## v1.1.5 (2026-12-24)
+Product Detail variant table: back-in-stock date/label inputs constrained to their columns so the date no longer covers Qty; qty fully visible; table scrolls horizontally on narrow screens instead of overlapping. CSS only.
