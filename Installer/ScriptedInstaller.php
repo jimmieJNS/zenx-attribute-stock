@@ -1,8 +1,9 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Attribute Stock installer (v1.1.1).
+ * zenX Attribute Stock installer (v1.2.2).
  * Creates Configuration > zenX Attribute Stock settings and the Catalog > zenX Attribute Stock
  * admin page. The variant-stock tables are created only if missing; the
  * pos_barcode column/index are added only if missing. Existing variant
@@ -12,12 +13,85 @@ use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
  * carried into the zenX equivalents, then the other POSM installs are
  * deleted (plugin trees, plugin_control rows, admin pages, POSM config
  * keys) — variant-stock tables and data are always preserved.
+ * v1.2.1 splits Dynamic Price Updater back out: price / model /
+ * quantity updating is the standalone zenX Dynamic Price Updater
+ * plugin; Attribute Stock keeps the picture swap on attribute select
+ * (per-variant pos_image column, added only if missing). The nine
+ * dynamic-price settings v1.2.0 created here are removed on upgrade
+ * once the standalone plugin is installed (it carries their values
+ * into its own ZENX_DPU_* settings — install it first); if the
+ * standalone is not installed yet they are left in place, harmless,
+ * so it can still carry them later. The two picture settings
+ * (swap on/off, main image selector) stay here.
  * Uninstall removes
  * the page and settings but NEVER drops the variant-stock tables or
  * their data.
  */
 class ScriptedInstaller extends ScriptedInstallBase
 {
+
+    /** ScriptedInstallHelpers (addConfigurationKey/deleteConfigurationKeys/
+     *  addConfigurationGroup) arrived in Zen Cart 2.0.1; on 2.0.0 do the
+     *  same work directly. addConfigurationGroup also changed signature:
+     *  2.0.1 takes (string $title, array $properties), 2.1+ takes
+     *  (array $properties). */
+    private function zenxAddConfigurationKey(string $key, array $properties): void
+    {
+        if (method_exists($this, 'addConfigurationKey')) {
+            $this->addConfigurationKey($key, $properties);
+            return;
+        }
+        global $db;
+        $exists = $db->Execute("SELECT configuration_id FROM " . TABLE_CONFIGURATION
+            . " WHERE configuration_key = '" . $db->prepare_input($key) . "' LIMIT 1");
+        if (!$exists->EOF) return;
+        $data = ['configuration_key' => $key, 'date_added' => 'now()'];
+        foreach (['configuration_title', 'configuration_value', 'configuration_description',
+                  'configuration_group_id', 'sort_order', 'use_function', 'set_function',
+                  'val_function'] as $field) {
+            if (isset($properties[$field])) $data[$field] = $properties[$field];
+        }
+        zen_db_perform(TABLE_CONFIGURATION, $data);
+    }
+
+    private function zenxAddConfigurationGroup(array $properties): int
+    {
+        global $db;
+        $title = (string)($properties['configuration_group_title'] ?? '');
+        if ($title !== '') {
+            $existing = $db->Execute("SELECT configuration_group_id FROM " . TABLE_CONFIGURATION_GROUP
+                . " WHERE configuration_group_title = '" . $db->prepare_input($title) . "'"
+                . " ORDER BY configuration_group_id LIMIT 1");
+            if (!$existing->EOF) return (int)$existing->fields['configuration_group_id'];
+        }
+        if (method_exists($this, 'addConfigurationGroup')) {
+            $param = (new ReflectionMethod($this, 'addConfigurationGroup'))->getParameters()[0] ?? null;
+            $type = $param !== null ? $param->getType() : null;
+            if ($type instanceof ReflectionNamedType && $type->getName() === 'string') {
+                // Zen Cart 2.0.1 signature. Its implementation runs a
+                // broken UPDATE (double WHERE) when sort_order is empty,
+                // which is a fatal DB error, so always supply one.
+                if (empty($properties['sort_order'])) {
+                    $max = $db->Execute("SELECT COALESCE(MAX(configuration_group_id), 0) AS m FROM " . TABLE_CONFIGURATION_GROUP);
+                    $properties['sort_order'] = (int)$max->fields['m'] + 1;
+                }
+                return (int)$this->addConfigurationGroup($title, $properties);
+            }
+            return (int)$this->addConfigurationGroup($properties);
+        }
+        $data = [];
+        foreach (['configuration_group_title', 'configuration_group_description',
+                  'sort_order', 'visible'] as $field) {
+            if (isset($properties[$field])) $data[$field] = $properties[$field];
+        }
+        zen_db_perform(TABLE_CONFIGURATION_GROUP, $data);
+        $groupId = (int)$db->insert_ID();
+        if (empty($properties['sort_order']) && $groupId > 0) {
+            $db->Execute("UPDATE " . TABLE_CONFIGURATION_GROUP . " SET sort_order = " . $groupId
+                . " WHERE configuration_group_id = " . $groupId);
+        }
+        return $groupId;
+    }
     private function ensureTables(): void
     {
         global $db;
@@ -30,6 +104,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             . " pos_hash char(32) NOT NULL DEFAULT '',"
             . " pos_model varchar(32) DEFAULT NULL,"
             . " pos_barcode varchar(128) DEFAULT NULL,"
+            . " pos_image varchar(255) DEFAULT NULL,"
             . " pos_date date NOT NULL DEFAULT '0001-01-01',"
             . " last_modified datetime NOT NULL DEFAULT '0001-01-01 00:00:00',"
             . " PRIMARY KEY (pos_id), KEY idx_products_id (products_id),"
@@ -38,6 +113,11 @@ class ScriptedInstaller extends ScriptedInstallBase
         if ($column->EOF) {
             $db->Execute("ALTER TABLE {$p}products_options_stock"
                 . " ADD COLUMN pos_barcode varchar(128) DEFAULT NULL AFTER pos_model");
+        }
+        $column = $db->Execute("SHOW COLUMNS FROM {$p}products_options_stock LIKE 'pos_image'");
+        if ($column->EOF) {
+            $db->Execute("ALTER TABLE {$p}products_options_stock"
+                . " ADD COLUMN pos_image varchar(255) DEFAULT NULL AFTER pos_barcode");
         }
         $index = $db->Execute("SHOW INDEX FROM {$p}products_options_stock"
             . " WHERE Key_name = 'idx_pos_barcode'");
@@ -130,7 +210,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             . " ORDER BY configuration_group_id LIMIT 1");
         $groupId = !$existingGroup->EOF
             ? (int)$existingGroup->fields['configuration_group_id']
-            : $this->addConfigurationGroup([
+            : $this->zenxAddConfigurationGroup([
                 'configuration_group_title' => 'zenX Attribute Stock',
                 'configuration_group_description' => 'Variant (attribute combination) stock manager',
                 'visible' => 1,
@@ -191,6 +271,10 @@ class ScriptedInstaller extends ScriptedInstallBase
                 'CSS selector for an option name label.', null],
             'ZENX_ATTRIBUTE_STOCK_CATALOG_ATTRIBUTE_IMAGE_SELECTOR' => ['Attribute Image Selector', '.attribImg',
                 'CSS selector for attribute images.', null],
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_SWAP_IMAGE' => ['Swap Picture On Attribute Select', 'true',
+                'Swap the main product picture to the variant picture, or the chosen attribute picture; restores the original picture when the choice has none.', $bool],
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR' => ['Main Image Selector', '',
+                'CSS selector of the main product picture. Blank = gallery first slide / product main image automatically.', null],
         ];
         $sort = 1;
         foreach ($settings as $key => [$title, $default, $description, $setFunction]) {
@@ -202,7 +286,7 @@ class ScriptedInstaller extends ScriptedInstallBase
                 'sort_order' => $sort++,
             ];
             if ($setFunction !== null) $properties['set_function'] = $setFunction;
-            $this->addConfigurationKey($key, $properties);
+            $this->zenxAddConfigurationKey($key, $properties);
         }
         // Keep every zenX key in the one group (self-heals split groups
         // left by earlier installer runs).
@@ -403,10 +487,58 @@ class ScriptedInstaller extends ScriptedInstallBase
         return @rmdir($dir);
     }
 
+    /**
+     * Remove the nine dynamic-price settings v1.2.0 created in this
+     * plugin, once the standalone zenX Dynamic Price Updater is
+     * installed (its installer carries the values into ZENX_DPU_*).
+     * If the standalone is not installed yet, leave them: they are
+     * harmless here and it can still carry them when installed.
+     * The picture settings stay in Attribute Stock.
+     */
+    private function removeDynamicPriceKeys(): void
+    {
+        global $db;
+        $p = defined('DB_PREFIX') ? DB_PREFIX : '';
+        $configTable = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : $p . 'configuration';
+        $standalone = $db->Execute("SELECT configuration_key FROM " . $configTable
+            . " WHERE configuration_key = 'ZENX_DPU_ENABLED' LIMIT 1");
+        if ($standalone->EOF) {
+            return;
+        }
+        $keys = ['ZENX_ATTRIBUTE_STOCK_CATALOG_DYNAMIC_PRICE',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_UPDATE_MODEL',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_UPDATE_QTY',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_PRICE_SELECTOR',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_SECOND_PRICE_SELECTOR',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_MODEL_SELECTOR',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_WEIGHT_SELECTOR',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_DYNAMIC_SHOW_LOADING',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_DYNAMIC_SHOW_CURRENCY'];
+        $removed = [];
+        foreach ($keys as $key) {
+            $r = $db->Execute("SELECT configuration_key FROM " . $configTable
+                . " WHERE configuration_key = '" . $key . "' LIMIT 1");
+            if (!$r->EOF) {
+                $removed[] = $key;
+            }
+            $db->Execute("DELETE FROM " . $configTable
+                . " WHERE configuration_key = '" . $key . "'");
+        }
+        if ($removed) {
+            $catalogDir = defined('DIR_FS_CATALOG') ? DIR_FS_CATALOG : '';
+            $logDir = defined('DIR_FS_LOGS') ? DIR_FS_LOGS : $catalogDir . 'logs/';
+            @file_put_contents(rtrim($logDir, '/') . '/zenx-attribute-stock-installer.log',
+                date('Y-m-d H:i:s') . ' zenX Attribute Stock v1.2.1 removed dynamic-price'
+                . ' settings now owned by zenX Dynamic Price Updater: '
+                . implode(', ', $removed) . "\n", FILE_APPEND);
+        }
+    }
+
     protected function executeInstall()
     {
         $this->ensureTables();
         $this->installSettings();
+        $this->removeDynamicPriceKeys();
         $this->removeOtherPosms();
         $this->registerAdminPage();
         parent::executeInstall();
@@ -415,6 +547,7 @@ class ScriptedInstaller extends ScriptedInstallBase
     {
         $this->ensureTables();
         $this->installSettings();
+        $this->removeDynamicPriceKeys();
         $this->removeOtherPosms();
         $this->registerAdminPage();
         parent::executeUpgrade($oldVersion);

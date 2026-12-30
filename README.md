@@ -1,6 +1,6 @@
-# zenX Attribute Stock v1.1.5
+# zenX Attribute Stock v1.2.7
 
-Variant stock manager for Zen Cart 2.2.2 / 2.2.3. Encapsulated plugin,
+Variant stock manager for Zen Cart 2.0.0-2.2.3. Encapsulated plugin,
 no core edits.
 
 ## What it does
@@ -9,7 +9,7 @@ no core edits.
   (product name/model, variant model/barcode, product ID) and filters: low stock,
   out of stock, negative, parent quantity ≠ variant sum, orphan rows, and
   products that have attributes but no variant rows. Inline quantity,
-  model/SKU and barcode editing, bulk add/subtract or set, confirmed bulk delete.
+  model/SKU, barcode and picture editing, bulk add/subtract or set, confirmed bulk delete.
 - **Product Detail** — one product's variants, parent quantity vs variant
   sum with a preview-then-confirm resync, per-variant save/delete, and
   add-a-variant for any attribute combination. Each variant row's actions
@@ -51,6 +51,14 @@ no core edits.
   Admin hooks restock variants when an order is deleted with restock and
   clean up variant rows when products, attributes or option values are
   deleted or copied.
+- **Picture swap on attribute select** — choosing attributes swaps the
+  main picture to the variant picture (per-variant picture field on
+  Product Detail, CSV `variant_image`) or the chosen attribute picture
+  (style 7 respected), restoring the original when the choice has none.
+  Dynamic price / model / quantity updating is **not** part of this
+  plugin — that is the standalone **zenX Dynamic Price Updater**
+  (Tools menu), which reads the variant model/quantity from these
+  tables when present but does not require this plugin.
 - **Settings** — enable switch, low-stock threshold, rows per page,
   parent resync behaviour (manual preview/confirm, or automatic after
   every edit), and the storefront hook options above.
@@ -59,7 +67,7 @@ no core edits.
 
 Uses the existing `products_options_stock` and
 `products_options_stock_attributes` tables. The installer adds only a
-nullable `pos_barcode varchar(128)` column and index if they are missing;
+nullable `pos_barcode varchar(128)` / `pos_image varchar(255)` columns if missing;
 existing variant data is not migrated or rewritten. Tools that read those
 tables (POS, order editing,
 inventory importers) keep working. Uninstall removes the admin page and
@@ -97,15 +105,15 @@ Admin > Modules > Plugin Manager > zenX Attribute Stock > Install.
 Then Catalog > zenX Attribute Stock.
 
 
-## v1.1.1 (2026-12-21)
+## v1.2.2 (2026-12-21)
 
 Settings tab reorganized into sections with labels left, fields right, search, collapsible sections and a sticky save bar with an unsaved-changes warning. Layout only; no setting values change.
 
-## v1.1.2 (2026-12-21)
+## v1.2.3 (2026-12-21)
 
 Dark-mode button fix: Settings Expand all / Collapse all (and all outline buttons in this admin) now have explicit light/dark background, text and border colors. CSS only.
 
-## v1.1.3 (2026-12-21)
+## v1.2.4 (2026-12-21)
 
 Variant Stock: Select all on page checkbox (header + toolbar, with
 selected count), Select all matching this filter for bulk qty/delete
@@ -119,6 +127,15 @@ written), and needs both the confirm tick and the confirm prompt.
 Variant names stored entity-encoded (1/16&quot;) now display as
 1/16" instead of the literal &quot;.
 
+## v1.2.6 (2026-12-23)
 
-## v1.1.5 (2026-12-24)
+Compatibility widened to Zen Cart 2.0.0-2.2.3 (PHP 8.0+). Installer configuration key/group writes now fall back on 2.0.0 and use the 2.0.1 string-title group signature; NOTIFY_AJAX_BOOTSTRAP_SEARCH_CLAUSES and NOTIFY_HEADER_END_CHECKOUT_ONE* do not exist before 2.2 (those two hooks stay inert on older cores, core search/checkout hooks still apply; catalog auto-loader now sets classPath so the observer loads on 2.0/2.1). No settings or data changes; upgrade via Plugin Manager as usual and delete the old version folder afterwards.
+
+
+## v1.2.7 (2026-12-24)
 Product Detail variant table: back-in-stock date/label inputs constrained to their columns so the date no longer covers Qty; qty fully visible; table scrolls horizontally on narrow screens instead of overlapping. CSS only.
+
+
+## v1.3.1 (2026-12-30)
+
+- Direct-access guards: opening a plugin PHP file by its web address now shows "Illegal Access" instead of a server error.

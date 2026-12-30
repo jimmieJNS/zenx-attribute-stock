@@ -1,7 +1,8 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && !is_file('includes/application_top.php')) { die('Illegal Access'); }
 /**
  * zenX Attribute Stock — admin (Catalog > zenX Attribute Stock).
- * Variant stock list/search/filter, inline quantity + model + barcode editing,
+ * Variant stock list/search/filter, inline quantity + model + barcode + picture editing,
  * bulk adjust, parent resync (preview first), product detail with
  * add/remove variant rows, Find Duplicate Models (base product models and
  * variant models combined), audit (mismatches, orphans, duplicates,
@@ -156,12 +157,13 @@ if ($action === 'export_csv') {
     header('X-Content-Type-Options: nosniff');
     $out = fopen('php://output', 'w');
     fputcsv($out, ['pos_id', 'products_id', 'products_model', 'product_name',
-        'pairs', 'variant_label', 'variant_model', 'variant_barcode', 'quantity',
+        'pairs', 'variant_label', 'variant_model', 'variant_barcode', 'variant_image', 'quantity',
         'oos_label_id', 'oos_label', 'back_in_stock_date']);
     foreach ($rows as $r) {
         fputcsv($out, [(int)$r['pos_id'], (int)$r['products_id'], (string)$r['products_model'],
             (string)$r['products_name'], (string)$r['pairs'], (string)$r['variant_label'],
             (string)($r['pos_model'] ?? ''), (string)($r['pos_barcode'] ?? ''),
+            (string)($r['pos_image'] ?? ''),
             ZenxAttributeStockManager::fmtQty((float)$r['products_quantity']),
             (int)($r['pos_name_id'] ?? 0), (string)($r['oos_label'] ?? ''),
             ZenxAttributeStockManager::isRealBisDate((string)($r['pos_date'] ?? ''))
@@ -295,7 +297,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $warn = zas_dup_model_error((string)($models[$posId] ?? ''), $posId, $pid);
             if ($warn !== '') $warnings[] = $warn;
             ZenxAttributeStockManager::updateVariant($posId, (float)$qtys[$posId],
-                (string)($models[$posId] ?? ''), (string)($barcodes[$posId] ?? ''), isset($labelIds[$posId]) ? (int)$labelIds[$posId] : null,
+                (string)($models[$posId] ?? ''), (string)($barcodes[$posId] ?? ''), null, isset($labelIds[$posId]) ? (int)$labelIds[$posId] : null,
                 array_key_exists($posId, $bisDates) ? trim((string)$bisDates[$posId]) : null);
         }
         foreach (array_unique($warnings) as $warn) $messageStack->add_session($warn, 'warning');
@@ -349,7 +351,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $newId = ($productsId > 0 && $pairs)
             ? ZenxAttributeStockManager::addVariant($productsId, $pairs, $qty,
                 (string)($_POST['new_model'] ?? ''), (string)($_POST['new_barcode'] ?? ''),
-                (int)($_POST['new_label'] ?? 0), trim((string)($_POST['new_bis'] ?? '')))
+                (string)($_POST['new_image'] ?? ''), (int)($_POST['new_label'] ?? 0),
+                trim((string)($_POST['new_bis'] ?? '')))
             : 0;
         if ($newId > 0) {
             ZenxAttributeStockManager::maybeResync($productsId);
@@ -379,7 +382,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 ZenxAttributeStockManager::updateVariant($posId, (float)$_POST['qty'],
                     (string)($_POST['model'] ?? ''), (string)($_POST['barcode'] ?? ''),
-                    (int)($_POST['label'] ?? 0), trim((string)($_POST['bis'] ?? '')));
+                    (string)($_POST['image'] ?? ''), (int)($_POST['label'] ?? 0),
+                    trim((string)($_POST['bis'] ?? '')));
                 ZenxAttributeStockManager::maybeResync($pid);
                 $warn = zas_dup_model_error((string)($_POST['model'] ?? ''), $posId, $pid);
                 if ($warn !== '') $messageStack->add_session($warn, 'warning');
@@ -460,12 +464,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? (float)($current['products_quantity'] ?? 0) + (float)$qtyRaw
                     : (float)$qtyRaw;
                 ZenxAttributeStockManager::updateVariant($existingId, $newQty, $model,
-                    (string)($rowIn['barcode'] ?? $current['pos_barcode'] ?? ''),
+                    (string)($rowIn['barcode'] ?? $current['pos_barcode'] ?? ''), null,
                     (int)($rowIn['label'] ?? 0), $bis);
                 $updated++;
             } else {
                 $newId = ZenxAttributeStockManager::addVariant($productsId, $pairs, (float)$qtyRaw,
-                    $model, (string)($rowIn['barcode'] ?? ''),
+                    $model, (string)($rowIn['barcode'] ?? ''), '',
                     (int)($rowIn['label'] ?? 0), $bis);
                 if ($newId > 0) $created++; else $skipped++;
             }
@@ -529,7 +533,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_MODEL', 'ZENX_ATTRIBUTE_STOCK_CATALOG_HOOKS_ENABLED',
             'ZENX_ATTRIBUTE_STOCK_CATALOG_DECREMENT', 'ZENX_ATTRIBUTE_STOCK_CATALOG_PLEASE_CHOOSE',
             'ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_QTY', 'ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_IN_STOCK_MESSAGE',
-            'ZENX_ATTRIBUTE_STOCK_CATALOG_CART_MODEL', 'ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_UNMANAGED'];
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_CART_MODEL', 'ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_UNMANAGED',
+            'ZENX_ATTRIBUTE_STOCK_CATALOG_SWAP_IMAGE'];
         $values = [];
         foreach ($boolKeys as $key) {
             $values[$key] = (($_POST[$key] ?? '') === 'true') ? 'true' : 'false';
@@ -553,6 +558,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $parts = array_filter(array_map('trim', explode(',', (string)($_POST[$listKey] ?? ''))),
                 static fn($v) => $v !== '' && ctype_digit($v));
             $values[$listKey] = implode(',', $parts);
+        }
+        foreach (['ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR'] as $textKey) {
+            $values[$textKey] = substr(trim((string)($_POST[$textKey] ?? '')), 0, 200);
         }
         $groupId = 0;
         $r = $db->Execute("SELECT configuration_group_id FROM " . TABLE_CONFIGURATION_GROUP
@@ -606,6 +614,8 @@ $tabs = ['variants' => 'Variant Stock', 'product' => 'Product Detail',
 .zas-admin .zas-reminder { border:1px solid rgba(245,158,11,.65); border-radius:.6rem;
   padding:.55rem .75rem; margin:0 0 .75rem; background:rgba(245,158,11,.13); }
 @media (max-width: 900px) { .zas-admin .zas-label-row { grid-template-columns: 1fr 1fr; } }
+.zas-admin .zas-image { width: 16em; }
+.zas-admin .zas-thumb { width: 44px; height: 34px; object-fit: cover; border-radius: .35rem; border: 1px solid var(--bs-border-color, #dee2e6); }
 .zas-admin .zas-intro { margin-bottom: .65rem; }
 .zas-admin .zas-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: .6rem; margin-bottom: .85rem; }
@@ -698,7 +708,7 @@ body.dark .zas-admin .zas-chip.zas-chip-orphan.zas-chip-active { background:#b91
 .zas-admin .zas-set-wrap { max-width: 62rem; }
 .zas-admin .zas-set-tools { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:0 0 .8rem; }
 .zas-admin .zas-set-tools .zas-set-search { flex:1 1 20rem; min-width:0; }
-/* Settings + outline buttons: explicit colors both themes (v1.1.2).
+/* Settings + outline buttons: explicit colors both themes (v1.2.3).
    Zen Cart admin is Bootstrap 3, which has no btn-outline-* classes,
    so those buttons inherited the dark skin's near-white body text on
    a white button face = invisible. Never rely on inheritance here. */
@@ -793,8 +803,10 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zas-admin">
   <h1 class="h3">zenX Attribute Stock <small class="text-muted"><?= ZenxAttributeStockManager::VERSION ?></small></h1>
-  <p class="text-muted zas-intro">Quantity, model/SKU and barcode for each attribute
-     combination, with parent-quantity resync, Find Duplicate Models, audit and CSV tools.</p>
+  <p class="text-muted zas-intro">Quantity, model/SKU, barcode and picture for each attribute
+     combination. On the product page, choosing attributes swaps the main picture
+     to the variant / attribute picture. (Dynamic price, model and quantity
+     updating is the separate zenX Dynamic Price Updater plugin, under Tools.)</p>
 
   <?php if (!$tablesOk) { ?>
   <div class="alert alert-danger">The variant-stock tables
@@ -841,7 +853,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
     <input type="hidden" name="cmd" value="zenx_attribute_stock">
     <input type="hidden" name="tab" value="variants">
     <input type="search" class="form-control zas-search" name="q" value="<?= zas_e($q) ?>"
-      placeholder="Search product, model, variant model, barcode or product ID">
+      placeholder="Search product, model, variant model, barcode, picture or product ID">
     <select class="form-select zas-filter" name="filter">
       <?php foreach (['all' => 'All variants', 'low' => 'Low stock', 'out' => 'Out of stock',
           'negative' => 'Negative stock', 'mismatch' => 'Parent ≠ variant sum',
@@ -982,7 +994,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
     <div class="table-responsive"><table class="table table-sm table-striped align-middle">
       <thead><tr><th><input type="checkbox" class="form-check-input zas-select-all"
         aria-label="Select all on page"></th><th>Product</th><th>Variant</th><th>Variant model / SKU</th>
-        <th>Barcode</th><th>Out-of-stock label</th><th>Back-in-stock date</th>
+        <th>Barcode</th><th>Picture</th><th>Out-of-stock label</th><th>Back-in-stock date</th>
         <th class="zas-num">Qty</th><th class="zas-num">Parent qty</th>
         <th>Last modified</th><th></th></tr></thead>
       <tbody>
@@ -1010,6 +1022,9 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
           <td><input type="text" class="form-control form-control-sm zas-barcode" maxlength="128"
             name="barcode[<?= (int)$r['pos_id'] ?>]" value="<?= zas_e($r['pos_barcode'] ?? '') ?>"
             placeholder="Barcode" aria-label="Variant barcode"></td>
+          <td><?php if (!empty($r['pos_image'])) { ?><img class="zas-thumb" alt=""
+            src="<?= zas_e((defined('DIR_WS_CATALOG_IMAGES') ? DIR_WS_CATALOG_IMAGES : DIR_WS_IMAGES) . $r['pos_image']) ?>"
+            title="<?= zas_e($r['pos_image']) ?>"><?php } else { ?><span class="text-muted small">—</span><?php } ?></td>
           <td><?= zas_label_select('label[' . (int)$r['pos_id'] . ']', (int)($r['pos_name_id'] ?? 0)) ?>
             <?php if ($qty <= 0 && !empty($r['oos_label'])) { ?><div class="small" style="color:<?= zas_e(ZenxAttributeStockManager::normaliseColor((string)($r['oos_label_color'] ?? ''))) ?>"><?= zas_e(ZenxAttributeStockManager::labelText((string)$r['oos_label'], zas_bis_value($r))) ?></div><?php } ?></td>
           <td><input type="date" class="form-control form-control-sm zas-bis"
@@ -1024,7 +1039,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
           <td class="small text-muted">#<?= (int)$r['pos_id'] ?></td>
         </tr>
       <?php } ?>
-      <?php if (!$rows) { ?><tr><td colspan="11" class="text-muted">No variant rows match.</td></tr><?php } ?>
+      <?php if (!$rows) { ?><tr><td colspan="12" class="text-muted">No variant rows match.</td></tr><?php } ?>
       </tbody></table></div>
   </form>
   <script>
@@ -1172,7 +1187,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
   <?php } ?>
 
   <div class="table-responsive"><table class="table table-sm table-striped align-middle">
-    <thead><tr><th>Variant</th><th>Variant model / SKU</th><th>Barcode</th>
+    <thead><tr><th>Variant</th><th>Variant model / SKU</th><th>Barcode</th><th>Picture</th>
       <th>Out-of-stock label</th><th>Back-in-stock date</th>
       <th class="zas-num">Qty</th><th class="zas-pairs">Pairs</th><th>Actions</th></tr></thead>
     <tbody>
@@ -1180,7 +1195,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
       <tr class="<?= $qty <= 0 ? 'zas-out' : ($qty <= $threshold ? 'zas-low' : '') ?>">
         <td><?= zas_e($r['variant_label'] ?: '(no attributes)') ?>
           <span class="text-muted small">#<?= (int)$r['pos_id'] ?></span></td>
-        <td colspan="7">
+        <td colspan="8">
           <form method="post" class="zas-variant-row"
             action="<?= zas_link('tab=product&action=save_variant&products_id=' . $productsId) ?>">
             <input type="hidden" name="securityToken" value="<?= zas_e($token) ?>">
@@ -1190,6 +1205,13 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
             <input type="text" class="form-control form-control-sm zas-barcode" maxlength="128"
               name="barcode" value="<?= zas_e($r['pos_barcode'] ?? '') ?>" placeholder="Barcode"
               aria-label="Variant barcode">
+            <span class="d-inline-flex align-items-center gap-1">
+              <?php if (!empty($r['pos_image'])) { ?><img class="zas-thumb" alt=""
+                src="<?= zas_e((defined('DIR_WS_CATALOG_IMAGES') ? DIR_WS_CATALOG_IMAGES : DIR_WS_IMAGES) . $r['pos_image']) ?>"><?php } ?>
+              <input type="text" class="form-control form-control-sm zas-image" maxlength="255"
+                name="image" value="<?= zas_e($r['pos_image'] ?? '') ?>"
+                placeholder="Picture path e.g. attributes/red.jpg"
+                aria-label="Variant picture path"></span>
             <?= zas_label_select('label', (int)($r['pos_name_id'] ?? 0)) ?>
             <input type="date" class="form-control form-control-sm zas-bis" name="bis"
               value="<?= zas_e(zas_bis_value($r)) ?>" aria-label="Back-in-stock date">
@@ -1208,7 +1230,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
         </td>
       </tr>
     <?php } ?>
-    <?php if (!$variants) { ?><tr><td colspan="8" class="text-muted">
+    <?php if (!$variants) { ?><tr><td colspan="9" class="text-muted">
       No variant rows yet for this product.</td></tr><?php } ?>
     </tbody></table></div>
 
@@ -1236,6 +1258,9 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
     <div class="zas-field zas-field-wide"><label class="form-label small">Barcode</label>
       <input type="text" class="form-control" maxlength="128" name="new_barcode" value=""
         placeholder="Scan or type barcode"></div>
+    <div class="zas-field zas-field-wide"><label class="form-label small">Picture</label>
+      <input type="text" class="form-control" maxlength="255" name="new_image" value=""
+        placeholder="Picture path e.g. attributes/red.jpg"></div>
     <div class="zas-field"><label class="form-label small">Out-of-stock label</label>
       <?= zas_label_select('new_label', ZenxAttributeStockManager::defaultLabelId(), 'form-select') ?></div>
     <div class="zas-field"><label class="form-label small">Back-in-stock date</label>
@@ -1698,7 +1723,7 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
     $preview = $_SESSION['zenx_attribute_stock_import_preview'] ?? null; ?>
   <h2 class="h5">Export</h2>
   <p>Download every variant row as CSV. Columns: <code>pos_id, products_id, products_model,
-     product_name, pairs, variant_label, variant_model, variant_barcode, quantity, oos_label_id, oos_label, back_in_stock_date</code> —
+     product_name, pairs, variant_label, variant_model, variant_barcode, variant_image, quantity, oos_label_id, oos_label, back_in_stock_date</code> —
      <code>pairs</code> is <code>option_id:value_id</code> joined by <code>;</code>.</p>
   <p><a class="btn btn-primary"
     href="<?= zas_link('tab=csv&action=export_csv&securityToken=' . urlencode($token)) ?>">
@@ -1939,6 +1964,31 @@ body.dark .zas-admin .btn-outline-danger:hover, body.dark .zas-admin .btn-outlin
             id="ZENX_ATTRIBUTE_STOCK_CATALOG_OPTIONAL_NAMES"
             name="ZENX_ATTRIBUTE_STOCK_CATALOG_OPTIONAL_NAMES"
             value="<?= zas_e(ZenxAttributeStockManager::setting('ZENX_ATTRIBUTE_STOCK_CATALOG_OPTIONAL_NAMES', '')) ?>"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="zas-set-section" data-zas-section>
+      <button type="button" class="zas-set-head" aria-expanded="false">
+        <span class="zas-set-chev" aria-hidden="true">&#9656;</span>
+        <span class="zas-set-title">6. Picture swap</span>
+        <span class="zas-set-sub">Main picture follows the chosen attributes</span>
+        <span class="zas-set-count">2 settings</span></button>
+      <div class="zas-set-body">
+        <p class="zas-set-note">Choosing attributes swaps the main picture to the variant
+           picture (set per variant on Product Detail, or CSV <code>variant_image</code>),
+           or the chosen attribute picture, and restores the original picture when the
+           choice has none. Dynamic price, model and quantity updating is the separate
+           <strong>zenX Dynamic Price Updater</strong> under Tools.</p>
+        <?php $check('ZENX_ATTRIBUTE_STOCK_CATALOG_SWAP_IMAGE', true, 'Swap picture on attribute select',
+            'Swap the main picture to the variant / attribute picture; restores the original when the choice has none.'); ?>
+        <div class="zas-set-row" data-zas-row data-search="main image selector picture gallery zenx_attribute_stock_catalog_main_image_selector">
+          <div><label class="zas-set-label" for="ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR">Main image selector</label>
+            <div class="zas-set-help">Blank = gallery first slide / main image automatically.</div>
+            <div class="zas-set-key">ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR</div></div>
+          <div class="zas-set-field"><input class="form-control" id="ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR"
+            name="ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR"
+            value="<?= zas_e(ZenxAttributeStockManager::setting('ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR', '')) ?>"></div>
         </div>
       </div>
     </section>

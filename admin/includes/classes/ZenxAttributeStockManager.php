@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
  * zenX Attribute Stock manager — variant (attribute-combination) stock.
  *
@@ -15,7 +16,7 @@
  */
 class ZenxAttributeStockManager
 {
-    public const VERSION = 'v1.1.8';
+    public const VERSION = 'v1.3.1';
 
     public static function e($v): string
     {
@@ -127,6 +128,7 @@ class ZenxAttributeStockManager
             . " WHERE unique_key = 'POSM' LIMIT 1");
         return !$r->EOF && (int)$r->fields['status'] === 1;
     }
+
 
 
     // ---------- out-of-stock labels (Define Labels parity) ----------
@@ -453,8 +455,9 @@ class ZenxAttributeStockManager
     {
         $p = self::p();
         $lang = self::langId();
+        $image = self::hasImageColumn() ? 'pos.pos_image' : 'NULL AS pos_image';
         self::ensureLabelMeta();
-        return "SELECT pos.pos_id, pos.products_id, pos.products_quantity, pos.pos_model, pos.pos_barcode,"
+        return "SELECT pos.pos_id, pos.products_id, pos.products_quantity, pos.pos_model, pos.pos_barcode, $image,"
             . " pos.pos_name_id, pos.pos_date, posn.pos_name AS oos_label,"
             . " COALESCE(NULLIF(zal.label_name, ''), posn.pos_name) AS oos_label_name,"
             . " COALESCE(zal.label_color, '#b45309') AS oos_label_color,"
@@ -832,34 +835,46 @@ class ZenxAttributeStockManager
         return $sql;
     }
 
-    public static function updateVariant(int $posId, float $qty, string $model, string $barcode = '', ?int $labelId = null, ?string $bisDate = null): bool
+    public static function updateVariant(int $posId, float $qty, string $model, string $barcode = '', ?string $image = null, ?int $labelId = null, ?string $bisDate = null): bool
     {
         global $db;
         $p = self::p();
         $model = substr(trim($model), 0, 32);
         $barcode = substr(trim($barcode), 0, 128);
+        $imageSql = '';
+        if ($image !== null && self::hasImageColumn()) {
+            $image = substr(trim($image), 0, 255);
+            $imageSql = ", pos_image = "
+                . ($image === '' ? 'NULL' : "'" . zen_db_input($image) . "'");
+        }
         $db->Execute("UPDATE {$p}products_options_stock"
             . " SET products_quantity = " . (float)$qty
             . ", pos_model = " . ($model === '' ? 'NULL' : "'" . zen_db_input($model) . "'")
             . ", pos_barcode = " . ($barcode === '' ? 'NULL' : "'" . zen_db_input($barcode) . "'")
+            . $imageSql
             . self::labelDateSql($labelId, $bisDate)
             . ", last_modified = NOW() WHERE pos_id = $posId");
         return true;
     }
 
-    public static function addVariant(int $productsId, array $pairs, float $qty, string $model, string $barcode = '', int $labelId = 0, string $bisDate = ''): int
+    public static function addVariant(int $productsId, array $pairs, float $qty, string $model, string $barcode = '', string $image = '', int $labelId = 0, string $bisDate = ''): int
     {
         global $db;
         $p = self::p();
         if (!$pairs || self::pairsContainPlaceholder($pairs) || self::findVariant($productsId, $pairs) > 0) return 0;
         $model = substr(trim($model), 0, 32);
         $barcode = substr(trim($barcode), 0, 128);
+        $image = substr(trim($image), 0, 255);
+        $imageCol = self::hasImageColumn() ? ', pos_image' : '';
+        $imageVal = self::hasImageColumn()
+            ? ', ' . ($image === '' ? 'NULL' : "'" . zen_db_input($image) . "'") : '';
         $db->Execute("INSERT INTO {$p}products_options_stock"
-            . " (products_id, pos_name_id, products_quantity, pos_hash, pos_model, pos_barcode, pos_date, last_modified)"
+            . " (products_id, pos_name_id, products_quantity, pos_hash, pos_model, pos_barcode$imageCol, pos_date, last_modified)"
             . " VALUES ($productsId, " . ($labelId > 0 && self::labelExists($labelId) ? $labelId : self::defaultLabelId()) . ", " . (float)$qty . ", '"
             . self::hashFor($productsId, $pairs) . "', "
             . ($model === '' ? 'NULL' : "'" . zen_db_input($model) . "'") . ", "
             . ($barcode === '' ? 'NULL' : "'" . zen_db_input($barcode) . "'")
+            . $imageVal
             . ", '" . self::normaliseBisDate($bisDate) . "', NOW())");
         $posId = (int)$db->insert_ID();
         foreach ($pairs as $optionId => $valueId) {
@@ -1242,7 +1257,8 @@ class ZenxAttributeStockManager
 
     /**
      * Validate parsed CSV rows. Each row: pos_id, products_id, pairs
-     * ("option:value;option:value"), variant_model, variant_barcode, quantity.
+     * ("option:value;option:value"), variant_model, variant_barcode,
+     * variant_image, quantity.
      * Returns list of ['row'=>..., 'status'=>..., 'detail'=>..., 'pos_id'=>int].
      */
     public static function previewImport(array $rows): array
@@ -1257,10 +1273,12 @@ class ZenxAttributeStockManager
             $qtyRaw = trim((string)($row['quantity'] ?? ''));
             $model = substr(trim((string)($row['variant_model'] ?? '')), 0, 32);
             $barcode = substr(trim((string)($row['variant_barcode'] ?? $row['barcode'] ?? '')), 0, 128);
+            $image = substr(trim((string)($row['variant_image'] ?? $row['image'] ?? '')), 0, 255);
             $labelId = array_key_exists('oos_label_id', $row) || array_key_exists('label_id', $row)
                 ? (int)($row['oos_label_id'] ?? $row['label_id'] ?? 0) : null;
             $bisDate = array_key_exists('back_in_stock_date', $row) || array_key_exists('bis_date', $row)
                 ? self::normaliseBisDate((string)($row['back_in_stock_date'] ?? $row['bis_date'] ?? '')) : null;
+            $imageCol = self::hasImageColumn() ? ', pos_image' : ', NULL AS pos_image';
             $pairs = [];
             foreach (explode(';', (string)($row['pairs'] ?? '')) as $pair) {
                 $pair = trim($pair);
@@ -1271,7 +1289,7 @@ class ZenxAttributeStockManager
             if ($qtyRaw === '' || !is_numeric($qtyRaw)) {
                 $out[] = ['line' => $line, 'status' => 'error',
                     'detail' => 'Quantity is missing or not a number.', 'pos_id' => 0,
-                    'products_id' => $productsId, 'pairs' => $pairs, 'qty' => 0.0, 'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate];
+                    'products_id' => $productsId, 'pairs' => $pairs, 'qty' => 0.0, 'model' => $model, 'barcode' => $barcode, 'image' => $image, 'label_id' => $labelId, 'bis_date' => $bisDate];
                 continue;
             }
             $qty = (float)$qtyRaw;
@@ -1286,14 +1304,14 @@ class ZenxAttributeStockManager
             }
             $existing = null;
             if ($posId > 0) {
-                $r = $db->Execute("SELECT pos_id, products_id, products_quantity, pos_model, pos_barcode, pos_name_id, pos_date"
+                $r = $db->Execute("SELECT pos_id, products_id, products_quantity, pos_model, pos_barcode, pos_name_id, pos_date" . $imageCol
                     . " FROM {$p}products_options_stock WHERE pos_id = $posId LIMIT 1");
                 if (!$r->EOF) $existing = $r->fields;
             }
             if ($existing === null && $productsId > 0 && $pairs) {
                 $found = self::findVariant($productsId, $pairs);
                 if ($found > 0) {
-                    $r = $db->Execute("SELECT pos_id, products_id, products_quantity, pos_model, pos_barcode, pos_name_id, pos_date"
+                    $r = $db->Execute("SELECT pos_id, products_id, products_quantity, pos_model, pos_barcode, pos_name_id, pos_date" . $imageCol
                         . " FROM {$p}products_options_stock WHERE pos_id = $found LIMIT 1");
                     if (!$r->EOF) $existing = $r->fields;
                 }
@@ -1302,6 +1320,7 @@ class ZenxAttributeStockManager
                 $changed = (float)$existing['products_quantity'] !== $qty
                     || (string)($existing['pos_model'] ?? '') !== $model
                     || (string)($existing['pos_barcode'] ?? '') !== $barcode
+                    || (string)($existing['pos_image'] ?? '') !== $image
                     || ($labelId !== null && (int)($existing['pos_name_id'] ?? 0) !== $labelId)
                     || ($bisDate !== null && self::normaliseBisDate((string)($existing['pos_date'] ?? '')) !== $bisDate);
                 $out[] = ['line' => $line, 'status' => $changed ? 'update' : 'unchanged',
@@ -1310,28 +1329,30 @@ class ZenxAttributeStockManager
                         . ', model ' . ((string)($existing['pos_model'] ?? '') ?: '(none)')
                         . ' → ' . ($model ?: '(none)')
                         . ', barcode ' . ((string)($existing['pos_barcode'] ?? '') ?: '(none)')
-                        . ' → ' . ($barcode ?: '(none)'),
+                        . ' → ' . ($barcode ?: '(none)')
+                        . ', image ' . ((string)($existing['pos_image'] ?? '') ?: '(none)')
+                        . ' → ' . ($image ?: '(none)'),
                     'pos_id' => (int)$existing['pos_id'],
                     'products_id' => (int)$existing['products_id'],
-                    'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate];
+                    'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'image' => $image, 'label_id' => $labelId, 'bis_date' => $bisDate];
             } elseif ($productsId > 0 && $pairs) {
                 $prod = self::product($productsId);
                 if ($prod === null) {
                     $out[] = ['line' => $line, 'status' => 'error',
                         'detail' => "Product $productsId does not exist.", 'pos_id' => 0,
-                        'products_id' => $productsId, 'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate];
+                        'products_id' => $productsId, 'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'image' => $image, 'label_id' => $labelId, 'bis_date' => $bisDate];
                 } else {
                     $out[] = ['line' => $line, 'status' => 'create',
                         'detail' => 'New variant for ' . (string)$prod['products_name']
                             . ' (' . (string)$prod['products_model'] . '), qty ' . self::fmtQty($qty),
                         'pos_id' => 0, 'products_id' => $productsId,
-                        'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate];
+                        'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'image' => $image, 'label_id' => $labelId, 'bis_date' => $bisDate];
                 }
             } else {
                 $out[] = ['line' => $line, 'status' => 'error',
                     'detail' => 'No matching variant and no products_id + pairs to create one.',
                     'pos_id' => 0, 'products_id' => $productsId,
-                    'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'label_id' => $labelId, 'bis_date' => $bisDate];
+                    'pairs' => $pairs, 'qty' => $qty, 'model' => $model, 'barcode' => $barcode, 'image' => $image, 'label_id' => $labelId, 'bis_date' => $bisDate];
             }
         }
         return $out;
@@ -1344,12 +1365,12 @@ class ZenxAttributeStockManager
         $touchedProducts = [];
         foreach ($preview as $item) {
             if ($item['status'] === 'update') {
-                self::updateVariant((int)$item['pos_id'], (float)$item['qty'], (string)$item['model'], (string)($item['barcode'] ?? ''), isset($item['label_id']) ? (int)$item['label_id'] : null, $item['bis_date'] ?? null);
+                self::updateVariant((int)$item['pos_id'], (float)$item['qty'], (string)$item['model'], (string)($item['barcode'] ?? ''), (string)($item['image'] ?? ''), isset($item['label_id']) ? (int)$item['label_id'] : null, $item['bis_date'] ?? null);
                 $updated++;
                 $touchedProducts[(int)$item['products_id']] = true;
             } elseif ($item['status'] === 'create' && $allowCreate) {
                 if (self::addVariant((int)$item['products_id'], (array)$item['pairs'],
-                    (float)$item['qty'], (string)$item['model'], (string)($item['barcode'] ?? ''), (int)($item['label_id'] ?? 0), (string)($item['bis_date'] ?? '')) > 0) {
+                    (float)$item['qty'], (string)$item['model'], (string)($item['barcode'] ?? ''), (string)($item['image'] ?? ''), (int)($item['label_id'] ?? 0), (string)($item['bis_date'] ?? '')) > 0) {
                     $created++;
                     $touchedProducts[(int)$item['products_id']] = true;
                 } else {

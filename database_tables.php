@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 // Variant-stock tables are shared with other tools; names only, no schema change.
 if (!defined('TABLE_PRODUCTS_OPTIONS_STOCK')) {
     define('TABLE_PRODUCTS_OPTIONS_STOCK', DB_PREFIX . 'products_options_stock');

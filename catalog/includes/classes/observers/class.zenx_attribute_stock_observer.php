@@ -1,6 +1,7 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
- * zenX Attribute Stock — storefront observer (v1.1.0).
+ * zenX Attribute Stock — storefront observer (v1.2.1).
  *
  * Original zenX clean-room code. Takes over the storefront behaviour a
  * variant-stock store needs once the legacy POSM plugin is removed:
@@ -10,8 +11,15 @@
  * product page, invalid-combination rejection on add-to-cart, and
  * optional stock messages / variant model display.
  *
- * Safety: while legacy POSM is still enabled this observer stands down
- * completely, so the two can never double-decrement. zenX POS sales
+ * On the product page, choosing attributes swaps the main picture to
+ * the variant picture (per-variant pos_image) or the chosen attribute
+ * picture, restoring the original when the choice has none. Dynamic
+ * price / model / quantity updating is NOT part of this plugin — that
+ * is the standalone zenX Dynamic Price Updater.
+ *
+ * Safety: while legacy POSM is still enabled the stock hooks stand
+ * down, so the two can never double-decrement; the picture swap runs
+ * independently. zenX POS sales
  * insert orders directly (no core order-creation notifiers fire), so
  * they are never seen here and keep decrementing variants themselves.
  */
@@ -20,15 +28,23 @@ class zenxAttributeStockObserver extends base
     public bool $enabled = false;
     /** @var array<int,array> per-order-line variant info captured at INIT */
     private array $lines = [];
+    private bool $legacyPosm = false;
 
     public function __construct()
     {
         if (!$this->settingBool('ZENX_ATTRIBUTE_STOCK_ENABLED', true)
-            || !$this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_HOOKS_ENABLED', true)
-            || $this->legacyPosmActive()) {
+            || !$this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_HOOKS_ENABLED', true)) {
             return;
         }
         $this->enabled = true;
+        $this->legacyPosm = $this->legacyPosmActive();
+        // Product-page script (dependent choices when zenX drives stock,
+        // picture swap on attribute select in any case).
+        $this->attach($this, ['NOTIFY_HTML_HEAD_END']);
+        if ($this->legacyPosm) {
+            // Legacy POSM still drives stock: never double-decrement.
+            return;
+        }
         $this->attach($this, [
             'NOTIFY_ORDER_PROCESSING_STOCK_DECREMENT_INIT',
             'NOTIFY_ORDER_PROCESSING_STOCK_DECREMENT_BEGIN',
@@ -45,7 +61,6 @@ class zenxAttributeStockObserver extends base
             'NOTIFY_HEADER_END_CHECKOUT_ONE_CONFIRMATION',
             'NOTIFY_HEADER_END_CHECKOUT_SUCCESS',
             'NOTIFY_HEADER_END_SHOPPING_CART',
-            'NOTIFY_HTML_HEAD_END',
         ]);
     }
 
@@ -90,6 +105,20 @@ class zenxAttributeStockObserver extends base
         $c = $db->Execute("SELECT configuration_value FROM " . $this->p() . "configuration"
             . " WHERE configuration_key = 'POSM_ENABLE' LIMIT 1");
         return $c->EOF || strtolower((string)$c->fields['configuration_value']) === 'true';
+    }
+
+
+    private function hasColumn(string $table, string $column): bool
+    {
+        global $db;
+        static $cache = [];
+        $key = $table . '.' . $column;
+        if (!isset($cache[$key])) {
+            $r = $db->Execute("SHOW COLUMNS FROM " . $this->p() . $table
+                . " LIKE '" . zen_db_input($column) . "'");
+            $cache[$key] = !$r->EOF;
+        }
+        return $cache[$key];
     }
 
     /** Option types whose values form variant combinations (default dropdown+radio). */
@@ -543,7 +572,7 @@ class zenxAttributeStockObserver extends base
     protected function notify_html_head_end(&$class, string $e, $currentPageBase = null): void
     {
         $pid = isset($_GET['products_id']) ? (int)zen_get_prid($_GET['products_id']) : 0;
-        if ($pid <= 0 || !$this->isVariantProduct($pid)) {
+        if ($pid <= 0) {
             return;
         }
         $page = (string)($currentPageBase ?? ($GLOBALS['current_page_base'] ?? ''));
@@ -551,9 +580,23 @@ class zenxAttributeStockObserver extends base
             return;
         }
         global $db;
+        $dependent = !$this->legacyPosm;
+        $swapImage = $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SWAP_IMAGE', true);
+        if (!$dependent && !$swapImage) {
+            return;
+        }
+        $prod = $db->Execute("SELECT products_id FROM " . $this->p() . "products"
+            . " WHERE products_id = $pid AND products_status = 1 LIMIT 1");
+        if ($prod->EOF) {
+            return;
+        }
+
+        // Variant rows (quantity / model / picture per combination).
         $variants = [];
-        $r = $db->Execute("SELECT pos.pos_id, pos.products_quantity, pos.pos_model, pos.pos_name_id, pos.pos_date,"
-            . " posa.options_id, posa.options_values_id"
+        $imageCol = $this->hasColumn('products_options_stock', 'pos_image')
+            ? ', pos.pos_image' : '';
+        $r = $db->Execute("SELECT pos.pos_id, pos.products_quantity, pos.pos_model, pos.pos_name_id"
+            . $imageCol . ", posa.options_id, posa.options_values_id"
             . " FROM " . $this->p() . "products_options_stock pos"
             . " INNER JOIN " . $this->p() . "products_options_stock_attributes posa"
             . " ON posa.pos_id = pos.pos_id"
@@ -562,6 +605,7 @@ class zenxAttributeStockObserver extends base
         while (!$r->EOF) {
             $posId = (int)$r->fields['pos_id'];
             if (!isset($byId[$posId])) {
+                $image = trim((string)($r->fields['pos_image'] ?? ''));
                 $byId[$posId] = [
                     'pairs' => [],
                     'qty' => (float)$r->fields['products_quantity'],
@@ -569,34 +613,65 @@ class zenxAttributeStockObserver extends base
                     'message' => $this->stockMessage($r->fields),
                     'color' => $this->labelColor($r->fields),
                     'out' => (float)$r->fields['products_quantity'] <= 0,
+                    'image' => $image !== ''
+                        ? (defined('DIR_WS_IMAGES') ? DIR_WS_IMAGES : 'images/') . $image : '',
                 ];
             }
             $byId[$posId]['pairs'][(int)$r->fields['options_id']] = (int)$r->fields['options_values_id'];
             $r->MoveNext();
         }
         $variants = array_values($byId);
-        if (!$variants) {
+
+        // Attribute pictures per option value (style 7 = never show).
+        $attrImages = [];
+        if ($swapImage) {
+            $r = $db->Execute("SELECT pa.options_id, pa.options_values_id, pa.attributes_image,"
+                . " po.products_options_images_style"
+                . " FROM " . $this->p() . "products_attributes pa"
+                . " INNER JOIN " . $this->p() . "products_options po"
+                . " ON po.products_options_id = pa.options_id"
+                . " WHERE pa.products_id = $pid");
+            while (!$r->EOF) {
+                $image = trim((string)($r->fields['attributes_image'] ?? ''));
+                if ($image !== '' && (int)$r->fields['products_options_images_style'] !== 7) {
+                    $attrImages[(int)$r->fields['options_id']][(int)$r->fields['options_values_id']]
+                        = (defined('DIR_WS_IMAGES') ? DIR_WS_IMAGES : 'images/') . $image;
+                }
+                $r->MoveNext();
+            }
+        }
+
+        if (!$variants && !$attrImages) {
             return;
         }
+        if ($dependent && !$variants) {
+            $dependent = false;
+        }
         $config = [
-            'dependent' => $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_DEPENDENT_ATTRIBUTES', true),
+            'dependent' => $dependent
+                && $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_DEPENDENT_ATTRIBUTES', true),
             'pleaseChoose' => $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_PLEASE_CHOOSE', true),
-            'hideOos' => $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_HIDE_OUT_OF_STOCK', false),
-            'showStock' => $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_STOCK', false)
-                || $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_IN_STOCK_MESSAGE', false),
-            'showModel' => $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_MODEL', false),
-            'showOosLabel' => true,
+            'hideOos' => !$this->legacyPosm
+                && $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_HIDE_OUT_OF_STOCK', false),
+            'showStock' => !$this->legacyPosm
+                && ($this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_STOCK', false)
+                    || $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_IN_STOCK_MESSAGE', false)),
+            'showModel' => !$this->legacyPosm
+                && $this->settingBool('ZENX_ATTRIBUTE_STOCK_CATALOG_SHOW_VARIANT_MODEL', false),
+            'showOosLabel' => !$this->legacyPosm,
             'wrapper' => $this->setting('ZENX_ATTRIBUTE_STOCK_CATALOG_ATTRIBUTE_WRAPPER_SELECTOR', ''),
             'pleaseText' => defined('ZENX_ATTRIBUTE_STOCK_TEXT_PLEASE_CHOOSE')
                 ? ZENX_ATTRIBUTE_STOCK_TEXT_PLEASE_CHOOSE : 'Please Choose',
+            'swapImage' => $swapImage,
+            'mainImageSelector' => $this->setting('ZENX_ATTRIBUTE_STOCK_CATALOG_MAIN_IMAGE_SELECTOR', ''),
         ];
         echo '<script>window.zenxAttributeStock=' . json_encode(
-            ['variants' => $variants, 'config' => $config],
+            ['variants' => $variants, 'attrImages' => $attrImages, 'config' => $config],
             JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) . ";</script>\n";
-        echo '<script>' . $this->dependentJs() . "</script>\n";
+        echo '<script>' . $this->productPageJs() . "</script>\n";
     }
 
-    private function dependentJs(): string
+    private function productPageJs(): string
     {
         return <<<'JS'
 (function(){
@@ -604,8 +679,8 @@ class zenxAttributeStockObserver extends base
   var cfg = data.config || {};
   function fields(){
     var out = {};
-    document.querySelectorAll('select[name^="id["], input[type="radio"][name^="id["]').forEach(function(el){
-      var m = el.name.match(/^id\[(\d+)\]/); if(!m) return;
+    document.querySelectorAll('select[name^="id["], input[type="radio"][name^="id["], input[type="checkbox"][name^="id["]').forEach(function(el){
+      var m = el.name.match(/^id\[(\d+)(?:_chk(\d+))?\]/); if(!m) return;
       (out[m[1]] = out[m[1]] || []).push(el);
     });
     return out;
@@ -615,7 +690,10 @@ class zenxAttributeStockObserver extends base
     Object.keys(f).forEach(function(oid){
       f[oid].forEach(function(el){
         if(el.tagName === 'SELECT' && el.value) sel[oid] = parseInt(el.value,10);
-        if(el.type === 'radio' && el.checked) sel[oid] = parseInt(el.value,10);
+        if((el.type === 'radio' || el.type === 'checkbox') && el.checked){
+          var m = el.name.match(/_chk(\d+)\]/);
+          sel[oid] = m ? parseInt(m[1],10) : parseInt(el.value,10);
+        }
       });
     });
     return sel;
@@ -625,6 +703,106 @@ class zenxAttributeStockObserver extends base
       return oid === exceptOid || variant.pairs[oid] === sel[oid];
     });
   }
+  function exactVariant(sel){
+    return data.variants.filter(function(v){
+      var keys = Object.keys(v.pairs);
+      return keys.length && keys.length === Object.keys(sel).length
+        && keys.every(function(oid){ return sel[oid] === v.pairs[oid]; });
+    })[0] || null;
+  }
+
+  // ---- variant stock message / model box (stock display only) ----
+  function updateStockBox(exact){
+    if(!cfg.showStock && !cfg.showModel && !cfg.showOosLabel) return;
+    var box = document.getElementById('zenx-variant-stock');
+    if(!box){
+      box = document.createElement('div');
+      box.id = 'zenx-variant-stock'; box.className = 'zenx-variant-stock';
+      var anchor = cfg.wrapper ? document.querySelector(cfg.wrapper) : null;
+      if(anchor) anchor.appendChild(box);
+      else {
+        var first = document.querySelector('select[name^="id["], input[name^="id["]');
+        var form = first ? first.closest('form') : null;
+        if(form) form.appendChild(box);
+      }
+    }
+    if(!box) return;
+    var parts = [];
+    if(exact && (cfg.showStock || (cfg.showOosLabel && exact.out))) parts.push(exact.message);
+    if(exact && cfg.showModel && exact.model) parts.push(exact.model);
+    box.textContent = parts.join(' - ');
+    box.style.color = (exact && exact.out && exact.color) ? exact.color : '';
+    box.style.fontWeight = (exact && exact.out) ? '600' : '';
+    box.style.display = parts.length ? '' : 'none';
+  }
+
+  // ---- picture swap on attribute select ----
+  var galleryOriginal = null;
+  function galleryParts(){
+    var main = null;
+    if(cfg.mainImageSelector) main = document.querySelector(cfg.mainImageSelector);
+    if(!main) main = document.querySelector(
+      '#zenxGalleryMain .zenx-gallery-link img, #zenxGalleryMain img,'
+      + ' #productMainImage img, .productMainImage img, #mainImage img');
+    if(!main) return null;
+    return {
+      main: main,
+      link: main.closest('a'),
+      thumb: document.querySelector('#zenxGalleryThumbs .zenx-thumb-slide img')
+    };
+  }
+  function swapImage(image){
+    if(!cfg.swapImage) return;
+    var parts = galleryParts(); if(!parts) return;
+    if(!galleryOriginal){
+      galleryOriginal = {
+        src: parts.main.getAttribute('src'),
+        href: parts.link ? parts.link.getAttribute('href') : null,
+        thumb: parts.thumb ? parts.thumb.getAttribute('src') : null
+      };
+    }
+    if(image){
+      parts.main.setAttribute('src', image);
+      if(parts.link) parts.link.setAttribute('href', image);
+      if(parts.thumb) parts.thumb.setAttribute('src', image);
+    } else {
+      if(galleryOriginal.src) parts.main.setAttribute('src', galleryOriginal.src);
+      if(parts.link && galleryOriginal.href) parts.link.setAttribute('href', galleryOriginal.href);
+      if(parts.thumb && galleryOriginal.thumb) parts.thumb.setAttribute('src', galleryOriginal.thumb);
+    }
+    var gallery = document.querySelector('[data-zenx-gallery]');
+    if(gallery) gallery.setAttribute('data-zenx-attrib-swapped', image ? '1' : '0');
+    // Bring the first slide (the swapped one) into view.
+    var mainEl = document.getElementById('zenxGalleryMain');
+    if(mainEl && mainEl.swiper && mainEl.swiper.slideTo) mainEl.swiper.slideTo(0);
+    document.querySelectorAll('#zenxGalleryMain .zenx-gallery-static-slide,'
+      + ' #zenxGalleryThumbs .zenx-thumb-static').forEach(function(slide){
+      slide.classList.toggle('is-active',
+        slide.getAttribute('data-zenx-gallery-index') === '0');
+    });
+  }
+  function chosenImage(sel, exact){
+    if(exact && exact.image) return exact.image;
+    var image = '';
+    Object.keys(sel).forEach(function(oid){
+      var map = (data.attrImages || {})[oid];
+      if(map && map[sel[oid]]) image = map[sel[oid]];
+    });
+    if(image) return image;
+    // Fallback: image maps annotated on the fields themselves
+    // (data-zenx-attrib-images / data-jns-attrib-images).
+    document.querySelectorAll('select[data-zenx-attrib-images], select[data-jns-attrib-images]')
+      .forEach(function(el){
+        if(!el.value) return;
+        try {
+          var m = JSON.parse(el.getAttribute('data-zenx-attrib-images')
+            || el.getAttribute('data-jns-attrib-images') || '{}');
+          if(m[el.value]) image = m[el.value];
+        } catch(e) {}
+      });
+    return image;
+  }
+
 
   function annotateFinal(f, sel){
     // Final selectable attribute: append model / stock status to each
@@ -654,15 +832,15 @@ class zenxAttributeStockObserver extends base
     });
   }
   function refresh(){
-    var f = fields(); if(!Object.keys(f).length) return;
+    var f = fields();
     var sel = chosen(f);
-    if(data.config.dependent || data.config.hideOos){
+    if((cfg.dependent || cfg.hideOos) && data.variants.length){
       Object.keys(f).forEach(function(oid){
         var available = {};
         data.variants.forEach(function(v){
           if(v.pairs[oid] === undefined) return;
           if(!consistent(v, sel, oid)) return;
-          if(data.config.hideOos && v.qty <= 0) return;
+          if(cfg.hideOos && v.qty <= 0) return;
           available[v.pairs[oid]] = true;
         });
         f[oid].forEach(function(el){
@@ -673,47 +851,27 @@ class zenxAttributeStockObserver extends base
               opt.disabled = !ok; opt.hidden = !ok;
             });
             if(el.value && el.selectedOptions[0] && el.selectedOptions[0].disabled) el.value = '';
-          } else if(el.type === 'radio'){
-            var ok = !!available[parseInt(el.value,10)];
+          } else if(el.type === 'radio' || el.type === 'checkbox'){
+            var m = el.name.match(/_chk(\d+)\]/);
+            var val = m ? parseInt(m[1],10) : parseInt(el.value,10);
+            var ok = !!available[val];
             el.disabled = !ok;
             var wrap = el.closest('label, .form-check, li, div');
-            if(wrap) wrap.style.display = ok ? '' : 'none';
+            if(wrap && el.type === 'radio') wrap.style.display = ok ? '' : 'none';
             if(!ok && el.checked) el.checked = false;
           }
         });
       });
+      sel = chosen(f);
     }
+    var exact = exactVariant(sel);
     annotateFinal(f, sel);
-    if(data.config.showStock || data.config.showModel || data.config.showOosLabel){
-      var exact = data.variants.filter(function(v){
-        var keys = Object.keys(v.pairs);
-        return keys.length && keys.every(function(oid){ return sel[oid] === v.pairs[oid]; });
-      })[0];
-      var box = document.getElementById('zenx-variant-stock');
-      if(!box){
-        box = document.createElement('div');
-        box.id = 'zenx-variant-stock'; box.className = 'zenx-variant-stock';
-        var anchor = data.config.wrapper ? document.querySelector(data.config.wrapper) : null;
-        if(!anchor){
-          var first = document.querySelector('select[name^="id["], input[type="radio"][name^="id["]');
-          anchor = first ? first.closest('form') : null;
-        }
-        if(anchor) anchor.appendChild(box);
-      }
-      if(box){
-        var parts = [];
-        if(exact && (data.config.showStock || (data.config.showOosLabel && exact.out))) parts.push(exact.message);
-        if(exact && data.config.showModel && exact.model) parts.push(exact.model);
-        box.textContent = parts.join(' - ');
-        box.style.color = (exact && exact.out && exact.color) ? exact.color : '';
-        box.style.fontWeight = (exact && exact.out) ? '600' : '';
-        box.style.display = parts.length ? '' : 'none';
-      }
-    }
+    updateStockBox(exact);
+    swapImage(chosenImage(sel, exact));
   }
   document.addEventListener('DOMContentLoaded', function(){
     var f = fields();
-    if(data.config.pleaseChoose){
+    if(cfg.pleaseChoose){
       Object.keys(f).forEach(function(oid){
         f[oid].forEach(function(el){
           if(el.tagName !== 'SELECT') return;
@@ -722,12 +880,12 @@ class zenxAttributeStockObserver extends base
             if(/please (choose|select)/i.test(o.textContent || '')) please = o;
           });
           if(please){
-            please.value = ''; please.textContent = data.config.pleaseText;
+            please.value = ''; please.textContent = cfg.pleaseText;
             please.disabled = false; please.hidden = false;
             el.insertBefore(please, el.options[0]);
           } else if(el.options.length){
             var opt = document.createElement('option');
-            opt.value = ''; opt.textContent = data.config.pleaseText;
+            opt.value = ''; opt.textContent = cfg.pleaseText;
             el.insertBefore(opt, el.options[0]);
           }
           // Always start on Please Choose, even when no placeholder
@@ -764,11 +922,13 @@ class zenxAttributeStockObserver extends base
       });
     }
     document.addEventListener('change', function(ev){
-      if(ev.target && /^id\[\d+\]/.test(ev.target.name || '')) refresh();
+      var name = (ev.target && ev.target.name) || '';
+      if(/^id\[/.test(name)) refresh();
     });
     refresh();
   });
 })();
 JS;
     }
+
 }
